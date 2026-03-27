@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Semi-Realistic Physics Dice</title>
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    #controls {
+      position: absolute;
+      top: 20px;
+      left: 20px;
+      z-index: 10;
+      display: flex;
+      gap: 10px;
+    }
+    button {
+      padding: 10px 16px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+
+<div id="controls">
+  <button id="stopBtn">Stop Slide</button>
+  <button id="rollBtn">Roll Dice</button>
+</div>
+
+<script src="https://unpkg.com/three@0.152.0/build/three.min.js"></script>
+<script>
+  // Scene
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87cefa);
+
+  // Camera
+  const camera = new THREE.PerspectiveCamera(
+    75,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    1000
+  );
+  camera.position.set(0, 2, 8);
+  camera.lookAt(0, 0, 0);
+
+  // Renderer
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  const floorY = -2;
+
+  // Dice face generator
+  function createDiceFace(number) {
+    const size = 256;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, size, size);
+
+    ctx.fillStyle = "black";
+
+    const dot = (x, y) => {
+      ctx.beginPath();
+      ctx.arc(x, y, 22, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
+    const mid = size / 2;
+    const offset = size / 4;
+
+    const positions = {
+      1: [[mid, mid]],
+      2: [[offset, offset], [size - offset, size - offset]],
+      3: [[offset, offset], [mid, mid], [size - offset, size - offset]],
+      4: [
+        [offset, offset],
+        [offset, size - offset],
+        [size - offset, offset],
+        [size - offset, size - offset],
+      ],
+      5: [
+        [offset, offset],
+        [offset, size - offset],
+        [mid, mid],
+        [size - offset, offset],
+        [size - offset, size - offset],
+      ],
+      6: [
+        [offset, offset],
+        [offset, mid],
+        [offset, size - offset],
+        [size - offset, offset],
+        [size - offset, mid],
+        [size - offset, size - offset],
+      ],
+    };
+
+    positions[number].forEach(([x, y]) => dot(x, y));
+
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  const materials = [
+    new THREE.MeshStandardMaterial({ map: createDiceFace(1) }),
+    new THREE.MeshStandardMaterial({ map: createDiceFace(2) }),
+    new THREE.MeshStandardMaterial({ map: createDiceFace(3) }),
+    new THREE.MeshStandardMaterial({ map: createDiceFace(4) }),
+    new THREE.MeshStandardMaterial({ map: createDiceFace(5) }),
+    new THREE.MeshStandardMaterial({ map: createDiceFace(6) }),
+  ];
+
+  const geometry = new THREE.BoxGeometry(1.2, 1.2, 1.2);
+  const cube = new THREE.Mesh(geometry, materials);
+  cube.position.set(0, 0, 0);
+  scene.add(cube);
+
+  // Lights
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.8);
+  hemi.position.set(0, 1, 0);
+  scene.add(hemi);
+
+  const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+  dir.position.set(3, 5, 2);
+  scene.add(dir);
+
+  // Physics parameters (medium weight)
+  let running = true;
+  let isDragging = false;
+  let prevRunningState = true;
+
+  let rolling = false;
+  let settled = false;
+
+  const gravity = -0.015;
+  const bounceRestitution = 0.45;
+  const linearDamping = 0.98;
+  const angularDamping = 0.97;
+
+  const velocity = new THREE.Vector3(0, 0, 0);
+  const angularVelocity = new THREE.Vector3(0, 0, 0);
+
+  // Idle bounce
+  let idleTime = 0;
+  const idleSpeed = 0.03;
+
+  function easeOutQuad(t) {
+    return 1 - (1 - t) * (1 - t);
+  }
+
+  function snapToNearestFace() {
+    const orientations = [
+      new THREE.Euler(0, 0, 0),
+      new THREE.Euler(0, Math.PI / 2, 0),
+      new THREE.Euler(0, Math.PI, 0),
+      new THREE.Euler(0, -Math.PI / 2, 0),
+      new THREE.Euler(-Math.PI / 2, 0, 0),
+      new THREE.Euler(Math.PI / 2, 0, 0),
+    ];
+
+    let best = 0;
+    let bestDist = Infinity;
+    const current = new THREE.Quaternion().setFromEuler(cube.rotation);
+
+    orientations.forEach((euler, i) => {
+      const q = new THREE.Quaternion().setFromEuler(euler);
+      const dist = 1 - Math.abs(q.dot(current));
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    });
+
+    cube.rotation.copy(orientations[best]);
+  }
+
+  function isAlmostStill() {
+    const lin = velocity.length();
+    const ang = angularVelocity.length();
+    return lin < 0.01 && ang < 0.01 && Math.abs(cube.position.y - floorY) < 0.05;
+  }
+
+  function applyPhysics() {
+    if (!rolling) return;
+
+    velocity.y += gravity;
+    cube.position.add(velocity);
+
+    if (cube.position.y - 0.6 <= floorY) {
+      cube.position.y = floorY + 0.6;
+
+      if (velocity.y < 0) {
+        velocity.y = -velocity.y * bounceRestitution;
+
+        angularVelocity.x += (Math.random() - 0.5) * 0.1;
+        angularVelocity.y += (Math.random() - 0.5) * 0.1;
+        angularVelocity.z += (Math.random() - 0.5) * 0.1;
+      }
+
+      velocity.x *= 0.9;
+      velocity.z *= 0.9;
+    }
+
+    velocity.multiplyScalar(linearDamping);
+    angularVelocity.multiplyScalar(angularDamping);
+
+    cube.rotation.x += angularVelocity.x;
+    cube.rotation.y += angularVelocity.y;
+    cube.rotation.z += angularVelocity.z;
+
+    if (!settled && isAlmostStill()) {
+      settled = true;
+      velocity.set(0, 0, 0);
+      angularVelocity.set(0, 0, 0);
+      snapToNearestFace();
+      rolling = false;
+      running = true;
+    }
+  }
+
+  function applyIdleBounce() {
+    if (!running || rolling || isDragging) return;
+    idleTime += idleSpeed;
+    const raw = Math.sin(idleTime);
+    const eased = easeOutQuad((raw + 1) / 2);
+    cube.position.y = (eased * 1.0) - 0.5;
+  }
+
+  function animate() {
+    requestAnimationFrame(animate);
+    applyIdleBounce();
+    applyPhysics();
+    renderer.render(scene, camera);
+  }
+
+  animate();
+
+  // Dragging system
+  const raycaster = new THREE.Raycaster();
+  const pointer = new THREE.Vector2();
+  const plane = new THREE.Plane();
+  const intersection = new THREE.Vector3();
+  const offset = new THREE.Vector3();
+
+  function setPointer(event) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  }
+
+  function onPointerDown(event) {
+    if (rolling) return;
+
+    setPointer(event);
+    raycaster.setFromCamera(pointer, camera);
+
+    const hit = raycaster.intersectObject(cube, false);
+    if (hit.length > 0) {
+      isDragging = true;
+      prevRunningState = running;
+      running = false;
+
+      plane.setFromNormalAndCoplanarPoint(
+        camera.getWorldDirection(new THREE.Vector3()).clone().negate(),
+        cube.position
+      );
+
+      raycaster.ray.intersectPlane(plane, intersection);
+      offset.copy(intersection).sub(cube.position);
+    }
+  }
+
+  function onPointerMove(event) {
+    if (!isDragging) return;
+    setPointer(event);
+    raycaster.setFromCamera(pointer, camera);
+
+    if (raycaster.ray.intersectPlane(plane, intersection)) {
+      cube.position.copy(intersection).sub(offset);
+    }
+  }
+
+  function onPointerUp() {
+    if (!isDragging) return;
+    isDragging = false;
+    running = prevRunningState;
+  }
+
+  renderer.domElement.addEventListener("pointerdown", onPointerDown);
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+
+  // Buttons
+  const stopBtn = document.getElementById("stopBtn");
+  const rollBtn = document.getElementById("rollBtn");
+
+  stopBtn.addEventListener("click", () => {
+    running = !running;
+    stopBtn.textContent = running ? "Stop Slide" : "Start Slide";
+  });
+
+  rollBtn.addEventListener("click", () => {
+    if (rolling) return;
+
+    running = false;
+    rolling = true;
+    settled = false;
+
+    cube.position.set(0, 0.5, 0);
+
+    velocity.set(
+      (Math.random() - 0.5) * 0.4,
+      0.35 + Math.random() * 0.15,
+      (Math.random() - 0.5) * 0.4
+    );
+
+    angularVelocity.set(
+      (Math.random() - 0.5) * 0.4,
+      (Math.random() - 0.5) * 0.4,
+      (Math.random() - 0.5) * 0.4
+    );
+  });
+
+  // Resize
+  window.addEventListener("resize", () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+</script>
+
+</body>
+</html>
